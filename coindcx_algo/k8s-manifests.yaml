@@ -1,0 +1,599 @@
+# CoinDCX Algo Platform — Kubernetes Manifests
+# Apply with: kubectl apply -f k8s/
+# Assumes namespace: coindcx-algo
+
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: coindcx-algo
+  labels:
+    name: coindcx-algo
+
+---
+# ─────────────────────────────────────────────────
+# API Service
+# ─────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api-service
+  namespace: coindcx-algo
+  labels:
+    app: api-service
+    tier: backend
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: api-service
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: api-service
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: api-service-sa
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+      containers:
+        - name: api
+          image: coindcx-algo/api:latest
+          ports:
+            - containerPort: 8000
+              name: http
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: db-credentials
+                  key: url
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: redis-credentials
+                  key: url
+            - name: KAFKA_BROKERS
+              valueFrom:
+                configMapKeyRef:
+                  name: platform-config
+                  key: kafka_brokers
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: jwt-secret
+                  key: secret
+            - name: PLATFORM_INTERNAL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: platform-internal
+                  key: token
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 15
+            periodSeconds: 30
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: api-service
+                topologyKey: kubernetes.io/hostname
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-service
+  namespace: coindcx-algo
+spec:
+  selector:
+    app: api-service
+  ports:
+    - port: 80
+      targetPort: 8000
+      name: http
+  type: ClusterIP
+
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: api-service-hpa
+  namespace: coindcx-algo
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: api-service
+  minReplicas: 3
+  maxReplicas: 20
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 60
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 75
+
+---
+# ─────────────────────────────────────────────────
+# Market Data Ingestion Workers
+# ─────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: market-data-ingestion
+  namespace: coindcx-algo
+  labels:
+    app: market-data-ingestion
+    tier: data
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: market-data-ingestion
+  template:
+    metadata:
+      labels:
+        app: market-data-ingestion
+    spec:
+      containers:
+        - name: ingestion-worker
+          image: coindcx-algo/market-data:latest
+          command: ["python", "-m", "coindcx_algo.market_data.ingestion_worker"]
+          env:
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: redis-credentials
+                  key: url
+            - name: KAFKA_BROKERS
+              valueFrom:
+                configMapKeyRef:
+                  name: platform-config
+                  key: kafka_brokers
+            - name: COINDCX_WS_URL
+              value: "wss://stream.coindcx.com"
+            - name: BINANCE_WS_URL
+              value: "wss://stream.binance.com:9443/ws"
+            - name: TIMESCALE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: timescale-credentials
+                  key: url
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2000m"
+              memory: "2Gi"
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8090
+            initialDelaySeconds: 20
+            periodSeconds: 30
+
+---
+# ─────────────────────────────────────────────────
+# Backtest Workers (Celery)
+# ─────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backtest-worker
+  namespace: coindcx-algo
+  labels:
+    app: backtest-worker
+    tier: compute
+spec:
+  replicas: 5
+  selector:
+    matchLabels:
+      app: backtest-worker
+  template:
+    metadata:
+      labels:
+        app: backtest-worker
+    spec:
+      containers:
+        - name: worker
+          image: coindcx-algo/backtest:latest
+          command:
+            - "celery"
+            - "-A"
+            - "coindcx_algo.backtesting.celery_app"
+            - "worker"
+            - "--loglevel=info"
+            - "--concurrency=4"
+            - "--queues=backtest_high,backtest_normal,backtest_low"
+          env:
+            - name: CELERY_BROKER_URL
+              valueFrom:
+                secretKeyRef:
+                  name: redis-credentials
+                  key: celery_url
+            - name: TIMESCALE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: timescale-credentials
+                  key: url
+            - name: S3_BUCKET
+              valueFrom:
+                configMapKeyRef:
+                  name: platform-config
+                  key: s3_backtest_bucket
+          resources:
+            requests:
+              cpu: "1000m"
+              memory: "2Gi"
+            limits:
+              cpu: "4000m"
+              memory: "8Gi"
+      # Backtest workers get dedicated nodes if available
+      tolerations:
+        - key: "compute-intensive"
+          operator: "Equal"
+          value: "true"
+          effect: "NoSchedule"
+
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: backtest-worker-hpa
+  namespace: coindcx-algo
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: backtest-worker
+  minReplicas: 2
+  maxReplicas: 30
+  metrics:
+    - type: External
+      external:
+        metric:
+          name: celery_queue_length
+          selector:
+            matchLabels:
+              queue: backtest_normal
+        target:
+          type: AverageValue
+          averageValue: "5"
+
+---
+# ─────────────────────────────────────────────────
+# Strategy Pod Template (spawned dynamically per strategy)
+# This is a template — actual pods are created by the execution engine
+# ─────────────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: strategy-pod-template
+  namespace: coindcx-algo
+data:
+  template.yaml: |
+    apiVersion: v1
+    kind: Pod
+    metadata:
+      name: strategy-{STRATEGY_ID}
+      namespace: coindcx-algo
+      labels:
+        app: strategy-runner
+        strategy-id: "{STRATEGY_ID}"
+        user-id: "{USER_ID}"
+        mode: "{MODE}"
+    spec:
+      restartPolicy: Always
+      serviceAccountName: strategy-runner-sa
+      # SECURITY: Hardened sandbox profile
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10000
+        runAsGroup: 10000
+        fsGroup: 10000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: strategy
+          image: coindcx-algo/sandbox:latest
+          env:
+            - name: STRATEGY_ID
+              value: "{STRATEGY_ID}"
+            - name: USER_ID
+              value: "{USER_ID}"
+            - name: DEPLOYMENT_ID
+              value: "{DEPLOYMENT_ID}"
+            - name: MODE
+              value: "{MODE}"
+            - name: EXCHANGE
+              value: "{EXCHANGE}"
+            - name: STRATEGY_PARAMS
+              value: "{STRATEGY_PARAMS_JSON}"
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: redis-credentials
+                  key: url
+            - name: PLATFORM_API_URL
+              value: "http://api-service.coindcx-algo.svc.cluster.local"
+            - name: PLATFORM_INTERNAL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: platform-internal
+                  key: token
+            - name: EXCHANGE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: "exchange-key-{USER_ID}"
+                  key: api_key
+            - name: EXCHANGE_API_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: "exchange-key-{USER_ID}"
+                  key: api_secret
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"        # Hard cap per strategy
+              memory: "512Mi"    # Hard cap per strategy
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: strategy-code
+              mountPath: /strategy/user_strategy.py
+              subPath: user_strategy.py
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            failureThreshold: 3
+      volumes:
+        - name: strategy-code
+          configMap:
+            name: "strategy-code-{STRATEGY_ID}"
+        - name: tmp
+          emptyDir:
+            sizeLimit: 100Mi
+      # Network policy enforced separately
+      # Egress only: Redis, platform API, exchange endpoints
+
+---
+# ─────────────────────────────────────────────────
+# Network Policy — Strategy pods can only reach allowed endpoints
+# ─────────────────────────────────────────────────
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: strategy-runner-network-policy
+  namespace: coindcx-algo
+spec:
+  podSelector:
+    matchLabels:
+      app: strategy-runner
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Allow health checks from API service only
+    - from:
+        - podSelector:
+            matchLabels:
+              app: api-service
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    # Allow DNS
+    - ports:
+        - protocol: UDP
+          port: 53
+    # Allow to Redis
+    - to:
+        - podSelector:
+            matchLabels:
+              app: redis
+      ports:
+        - protocol: TCP
+          port: 6379
+    # Allow to API service (order submission, heartbeat)
+    - to:
+        - podSelector:
+            matchLabels:
+              app: api-service
+      ports:
+        - protocol: TCP
+          port: 80
+    # Allow to CoinDCX exchange APIs (HTTPS + WSS)
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8      # Block internal cluster IPs except above
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 9443   # Binance WSS
+
+---
+# ─────────────────────────────────────────────────
+# Ingress — External traffic routing
+# ─────────────────────────────────────────────────
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: algo-platform-ingress
+  namespace: coindcx-algo
+  annotations:
+    kubernetes.io/ingress.class: "nginx"
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    # WebSocket support
+    nginx.ingress.kubernetes.io/proxy-http-version: "1.1"
+    nginx.ingress.kubernetes.io/configuration-snippet: |
+      proxy_set_header Upgrade $http_upgrade;
+      proxy_set_header Connection "upgrade";
+    cert-manager.io/cluster-issuer: "letsencrypt-prod"
+spec:
+  tls:
+    - hosts:
+        - algo.coindcx.com
+        - api.algo.coindcx.com
+      secretName: algo-tls-cert
+  rules:
+    - host: algo.coindcx.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: frontend-service
+                port:
+                  number: 80
+    - host: api.algo.coindcx.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: api-service
+                port:
+                  number: 80
+
+---
+# ─────────────────────────────────────────────────
+# RBAC — Service accounts with minimal permissions
+# ─────────────────────────────────────────────────
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: api-service-sa
+  namespace: coindcx-algo
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: strategy-runner-sa
+  namespace: coindcx-algo
+
+---
+# API service can create/delete strategy pods
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: strategy-pod-manager
+  namespace: coindcx-algo
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["create", "delete", "get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create", "delete", "get"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "delete"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: api-service-pod-manager
+  namespace: coindcx-algo
+subjects:
+  - kind: ServiceAccount
+    name: api-service-sa
+    namespace: coindcx-algo
+roleRef:
+  kind: Role
+  name: strategy-pod-manager
+  apiGroup: rbac.authorization.k8s.io
+
+---
+# Strategy runner has NO k8s API access
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: strategy-runner-role
+  namespace: coindcx-algo
+rules: []   # No permissions — intentionally empty
+
+---
+# ─────────────────────────────────────────────────
+# ConfigMap — platform-wide configuration
+# ─────────────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: platform-config
+  namespace: coindcx-algo
+data:
+  kafka_brokers: "kafka-0.kafka-headless:9092,kafka-1.kafka-headless:9092,kafka-2.kafka-headless:9092"
+  s3_backtest_bucket: "coindcx-algo-backtests"
+  s3_market_data_bucket: "coindcx-algo-market-data"
+  max_strategies_per_user_free: "3"
+  max_strategies_per_user_pro: "50"
+  max_strategies_per_user_institutional: "500"
+  backtest_max_concurrent_per_user_free: "1"
+  backtest_max_concurrent_per_user_pro: "5"
+  default_paper_capital_usdt: "10000"
+  kill_switch_enabled: "false"

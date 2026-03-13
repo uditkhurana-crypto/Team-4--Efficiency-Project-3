@@ -1,0 +1,259 @@
+# CoinDCX Algo Platform — Local Development Docker Compose
+# Start everything: docker compose up -d
+# View logs:        docker compose logs -f api
+# Stop everything:  docker compose down
+
+version: "3.9"
+
+services:
+
+  # ─────────────────────────────────────────────────
+  # PostgreSQL with TimescaleDB extension
+  # ─────────────────────────────────────────────────
+  postgres:
+    image: timescale/timescaledb:latest-pg15
+    container_name: algo_postgres
+    environment:
+      POSTGRES_DB: coindcx_algo
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: devpassword
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./schema.sql:/docker-entrypoint-initdb.d/01_schema.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d coindcx_algo"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─────────────────────────────────────────────────
+  # Redis (Cluster mode for production; standalone for dev)
+  # ─────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: algo_redis
+    command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy allkeys-lru
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  # ─────────────────────────────────────────────────
+  # Kafka + Zookeeper (single node for dev)
+  # ─────────────────────────────────────────────────
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.0
+    container_name: algo_zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2181:2181"
+
+  kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    container_name: algo_kafka
+    depends_on:
+      - zookeeper
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_LOG_RETENTION_HOURS: 168
+    ports:
+      - "9092:9092"
+    healthcheck:
+      test: kafka-broker-api-versions --bootstrap-server localhost:9092
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ─────────────────────────────────────────────────
+  # Kafka UI (dev convenience)
+  # ─────────────────────────────────────────────────
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: algo_kafka_ui
+    depends_on:
+      - kafka
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+    ports:
+      - "8090:8080"
+
+  # ─────────────────────────────────────────────────
+  # ClickHouse (analytics)
+  # ─────────────────────────────────────────────────
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.3
+    container_name: algo_clickhouse
+    environment:
+      CLICKHOUSE_DB: algo_analytics
+      CLICKHOUSE_USER: algo
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+      CLICKHOUSE_PASSWORD: devpassword
+    ports:
+      - "8123:8123"   # HTTP interface
+      - "9000:9000"   # Native interface
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+
+  # ─────────────────────────────────────────────────
+  # FastAPI backend
+  # ─────────────────────────────────────────────────
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    container_name: algo_api
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+asyncpg://postgres:devpassword@postgres:5432/coindcx_algo
+      REDIS_URL: redis://redis:6379
+      KAFKA_BROKERS: kafka:29092
+      JWT_SECRET: dev-jwt-secret-change-in-prod-please
+      PLATFORM_INTERNAL_TOKEN: dev-internal-token
+      MODE: development
+    ports:
+      - "8000:8000"
+    volumes:
+      - .:/app:ro   # Mount source for hot reload
+    command: >
+      uvicorn coindcx_algo.api.main:app
+      --host 0.0.0.0
+      --port 8000
+      --reload
+      --log-level info
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  # ─────────────────────────────────────────────────
+  # Celery backtest workers
+  # ─────────────────────────────────────────────────
+  celery-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    container_name: algo_celery
+    depends_on:
+      - redis
+      - postgres
+    environment:
+      DATABASE_URL: postgresql+asyncpg://postgres:devpassword@postgres:5432/coindcx_algo
+      REDIS_URL: redis://redis:6379
+      CELERY_BROKER_URL: redis://redis:6379/1
+      TIMESCALE_URL: postgresql://postgres:devpassword@postgres:5432/coindcx_algo
+    command: >
+      celery -A coindcx_algo.backtesting.celery_app worker
+      --loglevel=info
+      --concurrency=2
+      --queues=backtest_high,backtest_normal,backtest_low
+
+  flower:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    container_name: algo_flower
+    depends_on:
+      - redis
+    environment:
+      CELERY_BROKER_URL: redis://redis:6379/1
+    command: celery -A coindcx_algo.backtesting.celery_app flower --port=5555
+    ports:
+      - "5555:5555"
+
+  # ─────────────────────────────────────────────────
+  # Market data ingestion (reads from exchange WS, writes to Redis+Kafka)
+  # ─────────────────────────────────────────────────
+  market-data:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    container_name: algo_market_data
+    depends_on:
+      - redis
+      - kafka
+    environment:
+      REDIS_URL: redis://redis:6379
+      KAFKA_BROKERS: kafka:29092
+      TIMESCALE_URL: postgresql://postgres:devpassword@postgres:5432/coindcx_algo
+    command: python -m coindcx_algo.market_data.ingestion_worker
+
+  # ─────────────────────────────────────────────────
+  # Prometheus + Grafana (observability)
+  # ─────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.51.0
+    container_name: algo_prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=15d"
+
+  grafana:
+    image: grafana/grafana:10.4.0
+    container_name: algo_grafana
+    depends_on:
+      - prometheus
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: devpassword
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    ports:
+      - "3001:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./monitoring/grafana/datasources:/etc/grafana/provisioning/datasources:ro
+
+  # ─────────────────────────────────────────────────
+  # Vault (secrets management — dev mode)
+  # ─────────────────────────────────────────────────
+  vault:
+    image: hashicorp/vault:1.16
+    container_name: algo_vault
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: dev-root-token
+      VAULT_DEV_LISTEN_ADDRESS: "0.0.0.0:8200"
+    ports:
+      - "8200:8200"
+    cap_add:
+      - IPC_LOCK
+    command: vault server -dev
+
+volumes:
+  postgres_data:
+  redis_data:
+  clickhouse_data:
+  prometheus_data:
+  grafana_data:
+
+networks:
+  default:
+    name: coindcx_algo_network

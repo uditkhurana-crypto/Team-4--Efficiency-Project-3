@@ -1,0 +1,46 @@
+# CoinDCX Algo Platform — Strategy Sandbox Dockerfile
+#
+# SECURITY CRITICAL: This container runs untrusted user code.
+# Additional hardening is applied at the Kubernetes level:
+#   - seccompProfile: RuntimeDefault
+#   - readOnlyRootFilesystem: true
+#   - allowPrivilegeEscalation: false
+#   - runAsNonRoot: true
+#   - capabilities: drop ALL
+#   - network policy: egress only to exchange APIs and platform services
+
+FROM python:3.11-slim
+
+# Install minimal dependencies only
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Non-root sandbox user
+RUN groupadd -r sandbox && useradd -r -g sandbox sandbox
+
+WORKDIR /strategy
+
+# Install only the SDK and its deps
+COPY requirements.sandbox.txt .
+RUN pip install --no-cache-dir -r requirements.sandbox.txt
+
+# Copy SDK only — no API, no DB code
+COPY coindcx_algo/sdk/ ./coindcx_algo/sdk/
+COPY coindcx_algo/exchange/ ./coindcx_algo/exchange/
+COPY coindcx_algo/engine/ ./coindcx_algo/engine/
+COPY coindcx_algo/risk/ ./coindcx_algo/risk/
+
+RUN chown -R sandbox:sandbox /strategy
+
+USER sandbox
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/strategy \
+    # Resource limits enforced by Python runtime
+    MALLOC_ARENA_MAX=2
+
+# Default: run the strategy runner
+# The actual strategy file is mounted at /strategy/user_strategy.py
+CMD ["python", "-m", "coindcx_algo.engine.sandbox.runner"]

@@ -1,0 +1,9 @@
+# CoinDCX Algo Platform — LOCAL DEV only (no Kafka/Postgres/Redis needed)
+# Install: pip install -r requirements_local.txt
+
+python-dotenv==1.0.1
+pyjwt==2.8.0
+passlib[bcrypt]==1.7.4
+cryptography==42.0.7
+numpy==1.26.4
+pandas==2.2.2
